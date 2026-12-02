@@ -7,7 +7,7 @@ const path = require('path');
 
 const medidorEgress = require('./services/medidorEgress'); // debe cargarse antes que la BD
 const { initDB, pool } = require('./models/db');
-const { sincronizarCorreos } = require('./services/gmailService');
+const { sincronizarCorreos, rangoIncremental } = require('./services/gmailService');
 
 const authRoutes = require('./routes/auth');
 const facturasRoutes = require('./routes/facturas');
@@ -114,16 +114,8 @@ const iniciarCron = async () => {
     cronJob = cron.schedule(expresion, async () => {
       console.log(`⏰ Cron: sincronizando Gmail (cada ${horas}h)...`);
       try {
-        // Leer rango guardado
-        const rangoRes = await pool.query(
-          "SELECT clave, valor FROM configuracion WHERE clave IN ('sync_desde', 'sync_hasta')"
-        );
-        const rango = {};
-        rangoRes.rows.forEach(r => { rango[r.clave] = r.valor; });
-
-        const desde = rango.sync_desde || null;
-        // sync_hasta = siempre fecha de hoy
-        const hasta = new Date().toISOString().split('T')[0];
+        // Solo lo nuevo desde la última sincronización (con margen), no todo el rango
+        const { desde, hasta } = await rangoIncremental();
 
         console.log(`📅 Rango: ${desde} → ${hasta}`);
         await sincronizarCorreos(desde, hasta);
@@ -142,9 +134,7 @@ const iniciarCron = async () => {
     if (!ultima || Date.now() - ultima.getTime() > horas * 3600 * 1000) {
       setTimeout(async () => {
         try {
-          const r = await pool.query("SELECT valor FROM configuracion WHERE clave = 'sync_desde'");
-          const desde = r.rows[0]?.valor || null;
-          const hasta = new Date().toISOString().split('T')[0];
+          const { desde, hasta } = await rangoIncremental();
           console.log(`🌅 Sincronización de recuperación al iniciar: ${desde || '(sin fecha inicial)'} → ${hasta}`);
           await sincronizarCorreos(desde, hasta);
         } catch (e) {

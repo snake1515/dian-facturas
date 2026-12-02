@@ -42,6 +42,59 @@ const getAuthenticatedClient = async () => {
   return oauth2Client;
 };
 
+const pausa = (ms) => new Promise(res => setTimeout(res, ms));
+
+// Google limita las llamadas por minuto a Gmail. Si responde "cuota excedida"
+// (429 / rateLimitExceeded), se espera un minuto y se reintenta, en vez de fallar.
+const esErrorCuota = (err) => {
+  const code = err?.code || err?.response?.status;
+  const msg = String(err?.message || '');
+  return code === 429 || /quota exceeded|rate ?limit|userRateLimitExceeded|rateLimitExceeded/i.test(msg);
+};
+const conReintento = async (fn, intentos = 4) => {
+  for (let i = 1; ; i++) {
+    try { return await fn(); }
+    catch (err) {
+      if (!esErrorCuota(err) || i >= intentos) throw err;
+      console.log(`⏳ Gmail pidió bajar el ritmo (cuota por minuto). Esperando 60 s… (intento ${i}/${intentos - 1})`);
+      await pausa(60 * 1000);
+    }
+  }
+};
+
+// Correos ya revisados que NO generan factura nueva (sin XML DIAN, duplicados,
+// coincidencias con manuales). Se recuerdan para no volver a descargarlos en
+// cada sincronización (gastaba cuota de Gmail y ancho de banda).
+const asegurarTablaVistos = (() => {
+  let lista = null;
+  return () => (lista = lista || pool.query(`CREATE TABLE IF NOT EXISTS gmail_mensajes_vistos (
+      message_id TEXT PRIMARY KEY, motivo TEXT, visto_en TIMESTAMPTZ DEFAULT NOW())`).catch(e => { lista = null; throw e; }));
+})();
+const marcarVisto = async (messageId, motivo) => {
+  try {
+    await asegurarTablaVistos();
+    await pool.query(
+      'INSERT INTO gmail_mensajes_vistos (message_id, motivo) VALUES ($1, $2) ON CONFLICT (message_id) DO NOTHING',
+      [messageId, motivo]);
+  } catch (e) { /* no bloquear */ }
+};
+
+// Rango para las sincronizaciones automáticas (cron, al despertar, al reconectar):
+// solo desde la última sincronización exitosa (con 3 días de margen), no todo el
+// rango configurado. "Importar rango" sigue pudiendo traer todo.
+const rangoIncremental = async () => {
+  const r = await pool.query("SELECT clave, valor FROM configuracion WHERE clave IN ('sync_desde', 'last_sync')");
+  const cfg = {}; r.rows.forEach(x => { cfg[x.clave] = x.valor; });
+  const hoy = new Date().toISOString().split('T')[0];
+  let desde = cfg.sync_desde || null;
+  if (cfg.last_sync) {
+    const d = new Date(cfg.last_sync); d.setDate(d.getDate() - 3);
+    const margen = d.toISOString().split('T')[0];
+    if (!desde || margen > desde) desde = margen;
+  }
+  return { desde, hasta: hoy };
+};
+
 const sincronizarCorreosInterno = async (desde = null, hasta = null) => {
   console.log(`🔄 Iniciando sincronización de Gmail${desde ? ` desde ${desde} hasta ${hasta}` : ' (todo)'}...`);
   try {
@@ -75,12 +128,12 @@ const sincronizarCorreosInterno = async (desde = null, hasta = null) => {
     let messages = [];
     let pageToken = null;
     do {
-      const listRes = await gmail.users.messages.list({
+      const listRes = await conReintento(() => gmail.users.messages.list({
         userId: 'me',
         q: query,
         maxResults: 500,
         ...(pageToken ? { pageToken } : {}),
-      });
+      }));
       const batch = listRes.data.messages || [];
       messages = messages.concat(batch);
       pageToken = listRes.data.nextPageToken || null;
@@ -89,11 +142,13 @@ const sincronizarCorreosInterno = async (desde = null, hasta = null) => {
 
     console.log(`📬 Total correos a procesar: ${messages.length}`);
 
+    await asegurarTablaVistos();
     let nuevas = 0;
     for (const msg of messages) {
       try {
         const resultado = await procesarMensaje(gmail, msg.id);
         if (resultado) nuevas++;
+        await pausa(150); // ritmo suave para no superar la cuota por minuto de Gmail
       } catch (err) {
         if (!err.message?.includes('ya procesado')) {
           console.error(`❌ Error procesando mensaje ${msg.id}:`, err.message);
@@ -138,11 +193,13 @@ const procesarMensaje = async (gmail, messageId) => {
     'SELECT id FROM facturas WHERE gmail_message_id = $1', [messageId]
   );
   if (existe.rows.length > 0) throw new Error('ya procesado');
+  const visto = await pool.query('SELECT 1 FROM gmail_mensajes_vistos WHERE message_id = $1', [messageId]);
+  if (visto.rows.length > 0) throw new Error('ya procesado');
 
   // Una sola llamada a Gmail con el contenido completo
-  const msgRes = await gmail.users.messages.get({
+  const msgRes = await conReintento(() => gmail.users.messages.get({
     userId: 'me', id: messageId, format: 'full',
-  });
+  }));
 
   const parts = obtenerPartes(msgRes.data.payload);
 
@@ -156,9 +213,9 @@ const procesarMensaje = async (gmail, messageId) => {
     const mimeType = part.mimeType || '';
     if (!part.body?.attachmentId) continue;
 
-    const attRes = await gmail.users.messages.attachments.get({
+    const attRes = await conReintento(() => gmail.users.messages.attachments.get({
       userId: 'me', messageId, id: part.body.attachmentId,
-    });
+    }));
     const data = Buffer.from(attRes.data.data, 'base64');
 
     if (filename.endsWith('.zip') || mimeType.includes('zip')) {
@@ -220,6 +277,7 @@ const procesarMensaje = async (gmail, messageId) => {
     const headers = msgRes.data.payload?.headers || [];
     const asunto = headers.find(h => h.name === 'Subject')?.value || '(sin asunto)';
     console.log(`⚠️ Mensaje ${messageId} sin XML DIAN válido — asunto: "${asunto}" — adjuntos vistos: ${resumenAdjuntos}`);
+    await marcarVisto(messageId, 'sin_xml');
     return false;
   }
 
@@ -255,12 +313,16 @@ const procesarMensaje = async (gmail, messageId) => {
     // Si ya existe una de Gmail, omitir (deduplicación normal)
     if (existente.origen === 'gmail') {
       console.log(`⚠️ Factura ${datos.numero} de NIT ${datos.proveedorNit} ya existe — omitida`);
+      await marcarVisto(messageId, 'duplicada');
       throw new Error('ya procesado');
     }
     // Si existe una manual: NO se toca todavía. Se sube el XML/PDF a Storage
     // y se registra como "coincidencia pendiente" para que el usuario decida
     // si fusiona los datos (Aceptar) o la deja como está (Ignorar).
     console.log(`ℹ️ Factura ${datos.numero} ya existe como manual — guardando coincidencia pendiente`);
+    // Si la coincidencia ya estaba registrada, no se vuelven a subir los archivos
+    const yaCoincidencia = await pool.query('SELECT 1 FROM coincidencias_gmail WHERE gmail_message_id = $1', [messageId]);
+    if (yaCoincidencia.rows.length > 0) { await marcarVisto(messageId, 'coincidencia'); throw new Error('ya procesado'); }
 
     if (pdfBuffer && pdfFilename && GUARDAR_GMAIL) {
       try { await subirArchivo(pdfBuffer, pdfFilename, 'application/pdf'); }
@@ -286,6 +348,7 @@ const procesarMensaje = async (gmail, messageId) => {
         datos.formaPago || null, JSON.stringify(datos.productos || []),
       ]
     );
+    await marcarVisto(messageId, 'coincidencia');
 
     throw new Error('ya procesado');
   }
@@ -428,7 +491,7 @@ const sincronizarCorreos = async (desde, hasta) => {
   finally { sincronizacionEnCurso = null; }
 };
 
-module.exports = { getAuthUrl, exchangeCodeForTokens, sincronizarCorreos, recuperarPdfDesdeGmail };
+module.exports = { getAuthUrl, exchangeCodeForTokens, sincronizarCorreos, recuperarPdfDesdeGmail, rangoIncremental };
 
 
 

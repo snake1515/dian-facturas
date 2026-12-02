@@ -1,6 +1,6 @@
 const express = require('express');
 const { pool } = require('../models/db');
-const { getAuthUrl, exchangeCodeForTokens, sincronizarCorreos } = require('../services/gmailService');
+const { getAuthUrl, exchangeCodeForTokens, sincronizarCorreos, rangoIncremental } = require('../services/gmailService');
 const { authMiddleware, adminOnly } = require('../middleware/auth');
 
 // Primera dirección de FRONTEND_URL (puede traer varias separadas por coma)
@@ -39,9 +39,7 @@ router.get('/callback', async (req, res) => {
     setImmediate(async () => {
       try {
         if (req.app.locals.iniciarCron) await req.app.locals.iniciarCron();
-        const r = await pool.query("SELECT valor FROM configuracion WHERE clave = 'sync_desde'");
-        const desde = r.rows[0]?.valor || null;
-        const hasta = new Date().toISOString().split('T')[0];
+        const { desde, hasta } = await rangoIncremental();
         console.log(`🔄 Gmail reconectado: sincronizando ${desde || '(sin fecha inicial)'} → ${hasta}`);
         await sincronizarCorreos(desde, hasta);
       } catch (e) {
