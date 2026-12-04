@@ -1071,8 +1071,41 @@ function DetallePrestamoModal({ prestamo, devoluciones, cruces = [], prestamos =
   const [expandido, setExpandido] = React.useState(null);
   // Corrección de precios unitarios (solo si quien abre el modal pasa onSaved
   // y el usuario puede editar préstamos).
-  const { puede } = useAuth();
+  const { puede, isAdmin } = useAuth();
   const puedeCorregir = !!onSaved && !!puede?.editarPrestamos;
+  // Descripción editable solo por el administrador; se muestra la última edición
+  const [desc, setDesc] = React.useState({ texto: prestamo.observaciones || '', en: prestamo.observaciones_editado_en, por: prestamo.observaciones_editado_por });
+  const [editDesc, setEditDesc] = React.useState(false);
+  const [borradorDesc, setBorradorDesc] = React.useState('');
+  const [guardandoDesc, setGuardandoDesc] = React.useState(false);
+  React.useEffect(() => {
+    setDesc({ texto: prestamo.observaciones || '', en: prestamo.observaciones_editado_en, por: prestamo.observaciones_editado_por });
+    setEditDesc(false);
+  }, [prestamo.id, prestamo.observaciones, prestamo.observaciones_editado_en, prestamo.observaciones_editado_por]);
+  async function guardarDescripcion() {
+    setGuardandoDesc(true);
+    try {
+      const doc = await apiFetch(`/prestamos/${prestamo.id}/descripcion`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ observaciones: borradorDesc }),
+      });
+      setDesc({ texto: doc.observaciones || '', en: doc.observaciones_editado_en, por: doc.observaciones_editado_por });
+      setEditDesc(false);
+      // Mantener al día la copia en memoria (listas de Cruces/Movimientos) hasta el próximo refresco
+      prestamo.observaciones = doc.observaciones;
+      prestamo.observaciones_editado_en = doc.observaciones_editado_en;
+      prestamo.observaciones_editado_por = doc.observaciones_editado_por;
+    } catch (e) {
+      let msg = e.message;
+      try { msg = JSON.parse(msg).error || msg; } catch (_) { /* texto plano */ }
+      alert('No se pudo guardar la descripción: ' + msg);
+    }
+    setGuardandoDesc(false);
+  }
+  const fmtEditado = (iso) => {
+    try { return new Date(iso).toLocaleString('es-CO', { timeZone: 'America/Bogota', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true }); }
+    catch (_) { return iso; }
+  };
   const [editPrecios, setEditPrecios] = React.useState(false);
   const [precios, setPrecios] = React.useState({});
   const [guardandoP, setGuardandoP] = React.useState(false);
@@ -1120,9 +1153,36 @@ function DetallePrestamoModal({ prestamo, devoluciones, cruces = [], prestamos =
         <div><span style={{ color: 'var(--t-text-muted)', fontSize: 12 }}>Tipo: </span><Badge tipo={prestamo.tipo} /></div>
         <div><span style={{ color: 'var(--t-text-muted)', fontSize: 12 }}>Estado: </span><Badge tipo={prestamo.estado} /></div>
         {prestamo.soporte_url && <div><a href={`${API_BASE}/prestamos/soporte/${prestamo.soporte_url}`} target='_blank' rel='noreferrer' style={{ color: 'var(--t-accent)', fontSize: 12 }}>Ver PDF soporte</a></div>}
-        {prestamo.observaciones && (
+        {(desc.texto || isAdmin) && (
           <div style={{ gridColumn: '1 / -1', marginTop: 4, padding: '8px 10px', background: 'var(--t-bg-card)', borderRadius: 7, fontSize: 12, color: 'var(--t-text-secondary)', lineHeight: 1.5 }}>
-            <span style={{ color: 'var(--t-text-muted)', fontWeight: 500 }}>Descripción: </span>{prestamo.observaciones}
+            {editDesc ? (
+              <>
+                <div style={{ color: 'var(--t-text-muted)', fontWeight: 500, marginBottom: 4 }}>Descripción:</div>
+                <textarea value={borradorDesc} onChange={e => setBorradorDesc(e.target.value)} rows={5} autoFocus
+                  style={{ width: '100%', boxSizing: 'border-box', padding: '8px 10px', fontSize: 12, lineHeight: 1.5, borderRadius: 7, border: '1px solid var(--t-border)', background: 'var(--t-bg-inner)', color: 'var(--t-text-primary)', resize: 'vertical', fontFamily: 'inherit' }} />
+                <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 6 }}>
+                  <button type='button' onClick={() => setEditDesc(false)} disabled={guardandoDesc}
+                    style={{ padding: '5px 12px', fontSize: 12, borderRadius: 7, cursor: 'pointer', border: '1px solid var(--t-border)', background: 'transparent', color: 'var(--t-text-secondary)' }}>Cancelar</button>
+                  <button type='button' onClick={guardarDescripcion} disabled={guardandoDesc}
+                    style={{ padding: '5px 12px', fontSize: 12, borderRadius: 7, cursor: 'pointer', border: 'none', background: 'var(--t-accent)', color: '#fff', fontWeight: 600 }}>{guardandoDesc ? 'Guardando…' : 'Guardar'}</button>
+                </div>
+              </>
+            ) : (
+              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                <div style={{ flex: 1, whiteSpace: 'pre-wrap' }}>
+                  <span style={{ color: 'var(--t-text-muted)', fontWeight: 500 }}>Descripción: </span>{desc.texto || <em style={{ color: 'var(--t-text-muted)' }}>Sin descripción</em>}
+                </div>
+                {isAdmin && (
+                  <button type='button' onClick={() => { setBorradorDesc(desc.texto); setEditDesc(true); }} title='Editar descripción (solo administrador)'
+                    style={{ padding: '3px 9px', fontSize: 11, borderRadius: 6, cursor: 'pointer', border: '1px solid var(--t-border)', background: 'var(--t-bg-inner)', color: 'var(--t-text-primary)', flexShrink: 0 }}>✏️ Editar</button>
+                )}
+              </div>
+            )}
+            {desc.en && !editDesc && (
+              <div style={{ marginTop: 6, fontSize: 11, color: 'var(--t-text-muted)', fontStyle: 'italic' }}>
+                Editado el {fmtEditado(desc.en)}{desc.por ? ` por ${desc.por}` : ''}
+              </div>
+            )}
           </div>
         )}
       </div>

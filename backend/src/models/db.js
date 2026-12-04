@@ -227,6 +227,11 @@ const initDB = async () => {
       ALTER TABLE prestamo_cruces ADD COLUMN IF NOT EXISTS revisado_at TIMESTAMP;
       ALTER TABLE prestamo_cruces ADD COLUMN IF NOT EXISTS revisado_por VARCHAR(150);
 
+      -- Edición de la descripción (observaciones) de un documento de préstamo:
+      -- solo el administrador; se guarda cuándo y quién la editó por última vez.
+      ALTER TABLE prestamos ADD COLUMN IF NOT EXISTS observaciones_editado_en TIMESTAMPTZ;
+      ALTER TABLE prestamos ADD COLUMN IF NOT EXISTS observaciones_editado_por VARCHAR(150);
+
       -- Marca a nivel de grupo (no por par individual) cuando, al registrar el
       -- cruce, quedaron unidades de algún producto de una devolución sin
       -- asignar a ningún préstamo — para poder avisarlo en el historial y

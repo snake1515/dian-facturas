@@ -381,6 +381,22 @@ router.patch('/:id', authMiddleware, adminOnly, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Edición de la descripción (observaciones) de un documento. Solo admin.
+// Guarda la fecha/hora y el usuario de la última edición para mostrar
+// "Editado el … por …" debajo de la descripción.
+router.patch('/:id/descripcion', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    const texto = String(req.body?.observaciones ?? '').trim();
+    if (texto.length > 5000) return res.status(400).json({ error: 'La descripción es demasiado larga (máximo 5000 caracteres)' });
+    const quien = (req.user && (req.user.nombre || req.user.email)) || 'admin';
+    const { rows } = await pool.query(
+      `UPDATE prestamos SET observaciones = $1, observaciones_editado_en = NOW(), observaciones_editado_por = $2
+       WHERE id = $3 RETURNING *`, [texto || null, quien, req.params.id]);
+    if (!rows.length) return res.status(404).json({ error: 'Movimiento no encontrado' });
+    res.json(rows[0]);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // Corrección de precios unitarios desde el detalle del documento (pestaña
 // Movimientos). Solo cambia precio_unitario de cada producto; cantidades,
 // códigos y demás campos quedan intactos, por eso no afecta cruces ni estados.
